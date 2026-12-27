@@ -1,0 +1,11 @@
+{
+  "name": "telegram-message-proxy",
+  "private": true,
+  "engines": {"node": ">=22.13"},
+  "scripts": {
+    "start": "node --env-file=.env server.js",
+    "login": "node --env-file=.env login.js",
+    "test": "node --test"
+  },
+  "dependencies": {"telegram": "2.26.22"}
+}
