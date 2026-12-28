@@ -6,10 +6,10 @@ const key = 'a'.repeat(32)
 async function setup(t, send, timeout) {
   const server = createServer(send,key,timeout)
   // Exercise the HTTP request handler without opening a network socket.
-  return (message, token=key, accept, body=JSON.stringify({message})) => new Promise(resolve => {
+  return (message, token=key, accept, body=JSON.stringify({message}), url='/api/message') => new Promise(resolve => {
     const req = require('node:stream').Readable.from([Buffer.from(body)])
     req.method = 'POST'
-    req.url = '/api/message'
+    req.url = url
     req.headers = {accept,authorization:'Bearer '+token,'content-type':'application/json'}
     server.emit('request',req,{
       writeHead(status){this.status=status},
@@ -123,4 +123,119 @@ for (const [input,format,multipart] of [
   })
   else assert.equal(await result.text(),multipart ? first+'\n'+second : first)
   assert.equal(handler,null)
+})
+
+test('HTTP navigation follows only arrow callbacks, handles edits and replacement messages', async t => {
+  const {Api} = require('telegram')
+  const {NewMessage} = require('telegram/events')
+  const {EditedMessage} = require('telegram/events/EditedMessage')
+  const {createRelay} = require('./telegram')
+  const handlers = new Map(), calls = []
+  const bot = new Api.InputPeerUser({userId:5,accessHash:1})
+  bot.id = 5
+  function emit(id,text,label,userId=5,replyToMsgId=10) {
+    const button = (text,data) => new Api.KeyboardButtonCallback({text,data:Buffer.from(data)})
+    const message = {id,peerId:{userId},message:text,replyTo:{replyToMsgId},
+      replyMarkup:{rows:[
+        {buttons:[button('⬅️','back'),button(label,'noop'),button('➡️','forward')]},
+        {buttons:[button('Download','download'),button('Functions','functions')]}
+      ]}}
+    for (const handler of [...new Set(handlers.values())]) handler({message})
+  }
+  const client = {
+    addEventHandler(fn,event){handlers.set(event,fn)},
+    removeEventHandler(fn,event){handlers.delete(event)},
+    async sendMessage(){
+      emit(11,'  First\n','1\\2')
+      return {id:10}
+    },
+    async invoke(request){
+      calls.push([request.msgId,request.data.toString()])
+      emit(11,'wrong chat','2/2',6)
+      emit(14,'wrong reply','2/2',5,4)
+      emit(11,'old page','1/2')
+      if (calls.length === 1) emit(11,'  Second ✅\n','2/2')
+      else emit(15,'First again','1 of 2',5,11)
+    }
+  }
+  const post = await setup(t,createRelay(client,bot,'raw',NewMessage,EditedMessage),2000)
+  const page = (cursor,token=key) => post(null,token,undefined,JSON.stringify({cursor}),'/api/page')
+  const first = await (await post('7',key,undefined,JSON.stringify({message:'7',pageLimit:1}))).json()
+  assert.equal(first.pagination.page,1)
+  assert.equal(first.pagination.totalPages,2)
+  assert.equal(first.pagination.previousCursor,null)
+  assert.equal(JSON.stringify(first).includes('forward'),false)
+  const next = first.pagination.nextCursor
+  assert.equal((await page(next,'bad')).status,401)
+  assert.equal((await page('download')).status,410)
+  assert.equal((await page(null)).status,400)
+  assert.deepEqual(calls,[])
+  const second = await (await page(next)).json()
+  assert.equal(second.response,'  Second ✅\n')
+  assert.equal(second.pagination.page,2)
+  assert.equal(second.pagination.nextCursor,null)
+  assert.equal((await page(next)).status,410)
+  const again = await (await page(second.pagination.previousCursor)).json()
+  assert.equal(again.response,'First again')
+  assert.deepEqual(calls,[[11,'forward'],[11,'back']])
+  calls.length = 0
+  const both = await (await post('7')).json()
+  assert.deepEqual(both.pages,[{page:1,text:'  First\n'},{page:2,text:'  Second ✅\n'}])
+  assert.equal(both.pagination.nextCursor,null)
+  assert.deepEqual(calls,[[11,'forward']])
+  assert.equal(handlers.size,0)
+})
+
+test('rejects unrelated controls and expires page cursors',t=>{
+  const {createPager,navigation} = require('./pagination')
+  const pager = createPager()
+  const arrow = {className:'KeyboardButtonCallback',text:'Next',data:Buffer.from('x')}
+  const message = {id:4,replyMarkup:{rows:[{buttons:[{text:'Download'},{text:'1/2'},arrow]}]}}
+  const cursor = pager.publish([message],3).nextCursor
+  t.mock.timers.enable({apis:['Date'],now:1})
+  pager.reset()
+  assert.equal(pager.take(cursor),undefined)
+  const token = pager.publish([message],3).nextCursor
+  assert.ok(token)
+  t.mock.timers.tick(300001)
+  assert.equal(pager.take(token),undefined)
+  arrow.text = 'Functions'
+  assert.ok(!navigation(message).next)
+  arrow.text = '➡️'
+  arrow.className = 'KeyboardButtonUrl'
+  assert.ok(!navigation(message).next)
+})
+
+test('batch keeps the summary separate and leaves a cursor after the limit', async t => {
+  const calls = []
+  const post = await setup(t,async (message,signal,cursor)=>{
+    const page = cursor ? Number(cursor) : 1
+    calls.push(page)
+    const messages = page === 1 ? ['summary','result 1'] : ['result '+page]
+    return {messages,response:messages[0],messageCount:messages.length,
+      pagination:{page,totalPages:9,messageIndex:messages.length-1,nextCursor:String(page+1)}}
+  })
+  const result = await (await post('test')).json()
+  assert.deepEqual(calls,[1,2,3,4,5])
+  assert.equal(result.response,'summary')
+  assert.equal(result.pages[0].text,'result 1')
+  assert.equal(result.messageCount,6)
+  assert.equal(result.messages[result.pagination.messageIndex],'result 5')
+  assert.equal(result.pagination.nextCursor,'6')
+  const limited = n => post(null,key,undefined,JSON.stringify({message:'test',pageLimit:n}))
+  assert.equal((await (await limited(3)).json()).pages.length,3)
+  for (const n of [0,6,2.5,'2']) assert.equal((await limited(n)).status,400)
+})
+
+test('a Telegram wait preserves earlier pages and blocks further requests',async t=>{
+  const post = await setup(t,async (_,signal,cursor)=>{
+    if (cursor) throw Object.assign(Error('wait'),{seconds:15})
+    return {messages:['first'],response:'first',messageCount:1,
+      pagination:{page:1,totalPages:3,messageIndex:0,nextCursor:'old'}}
+  })
+  const result = await (await post('test')).json()
+  assert.deepEqual(result.pages,[{page:1,text:'first'}])
+  assert.equal(result.pagination.nextCursor,null)
+  assert.deepEqual(result.pageError,{error:'telegram_wait',retryAfter:15})
+  assert.equal((await post('again')).status,429)
 })

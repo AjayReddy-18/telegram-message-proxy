@@ -6,10 +6,39 @@ function mockReply(message) {
   return {response:message, messages:[message], messageCount:1}
 }
 
+async function collectPages(first, limit, send, signal, cooldown) {
+  const messages = [...first.messages]
+  const pages = []
+  let pagination = first.pagination
+  let pageError
+  while (true) {
+    const {page, messageIndex, nextCursor} = pagination
+    pages.push({page, text:messages[messageIndex]})
+    if (!nextCursor || pages.length >= limit) break
+    try {
+      signal.throwIfAborted()
+      const next = await send(undefined, signal, nextCursor)
+      pagination = {...next.pagination, messageIndex:messages.length + next.pagination.messageIndex}
+      messages.push(...next.messages)
+    } catch (error) {
+      // Navigation consumes both cursors, even when the callback fails.
+      pagination = {...pagination, previousCursor:null, nextCursor:null}
+      pageError = cooldown(error) || {error:signal.aborted ? 'telegram_timeout' : 'telegram_error'}
+      break
+    }
+  }
+  return {...first, messages, messageCount:messages.length, pages, pagination, pageError}
+}
+
 function createServer(send, key, timeout = 30000) {
   if (!/^[!-~]{32,128}$/.test(key || '')) throw Error('Invalid API_KEY')
   const auth = Buffer.from('Bearer ' + key)
   let busy = false, retryAt = 0, reset = 0, count = 0
+  function cooldown(error) {
+    if (!Number.isSafeInteger(error?.seconds) || error.seconds <= 0) return
+    retryAt = Date.now() + error.seconds * 1000
+    return {error:'telegram_wait',retryAfter:error.seconds}
+  }
   return http.createServer({requestTimeout:10000, headersTimeout:5000}, async (req,res) => {
     function respond(status, data) {
       res.writeHead(status, {'Content-Type':'application/json','Cache-Control':'no-store'})
@@ -20,12 +49,14 @@ function createServer(send, key, timeout = 30000) {
     if (req.method === 'GET' && req.url === '/health')
       return retryAfter > 0 ? respond(503,{status:'cooldown',retryAfter})
         : respond(200,{status:busy ? 'busy' : 'ready'})
-    if (req.method !== 'POST' || req.url !== '/api/message') return fail(404,'not_found')
+    const paging = req.url === '/api/page'
+    if (req.method !== 'POST' || (!paging && req.url !== '/api/message')) return fail(404,'not_found')
     const token = Buffer.from(req.headers.authorization || '')
     if (token.length !== auth.length || !timingSafeEqual(token,auth)) return fail(401,'unauthorized')
     if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json')
       return fail(415,'expected_json')
-    let message
+    const plain = req.headers.accept === 'text/plain'
+    let message, cursor, pageLimit = plain || paging ? 1 : 5
     try {
       const chunks = []
       let bytes = 0
@@ -37,9 +68,17 @@ function createServer(send, key, timeout = 30000) {
       // Use the original numeric token so long numbers don't lose digits.
       const body = JSON.parse(Buffer.concat(chunks).toString(), (key, value, context) =>
         key === 'message' && typeof value === 'number' ? context.source : value)
-      message = body?.message
-      if (typeof message !== 'string' || !message.trim())
-        return fail(400,'invalid_message')
+      if (paging) {
+        cursor = body?.cursor
+        if (typeof cursor !== 'string' || !cursor.trim()) return fail(400,'invalid_cursor')
+        if (send === mockReply) return fail(410,'invalid_cursor')
+      } else {
+        if (body?.pageLimit !== undefined) pageLimit = body.pageLimit
+        if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 5)
+          return fail(400,'invalid_page_limit')
+        message = body?.message
+        if (typeof message !== 'string' || !message.trim()) return fail(400,'invalid_message')
+      }
     } catch { return fail(400,'invalid_json') }
     if (retryAfter > 0) return respond(429,{error:'telegram_wait',retryAfter})
     if (busy) return fail(429,'busy')
@@ -49,19 +88,20 @@ function createServer(send, key, timeout = 30000) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(),timeout)
     try {
-      const response = await send(message,controller.signal)
-      if (req.headers.accept === 'text/plain') {
+      let response = await send(message,controller.signal,cursor)
+      if (!paging && response.pagination && pageLimit > 1)
+        response = await collectPages(response,pageLimit,send,controller.signal,cooldown)
+      if (plain) {
         const text = typeof response === 'string' ? response : response.messages.join('\n')
         res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'})
         return res.end(text)
       }
       respond(200, typeof response === 'string' ? {success:true,response} : {success:true,...response})
     } catch (error) {
+      if (error?.message === 'invalid_cursor') return fail(410,'invalid_cursor')
       if (controller.signal.aborted) return respond(504,{error:'telegram_timeout'})
-      if (Number.isSafeInteger(error?.seconds) && error.seconds > 0) {
-        retryAt = Date.now() + error.seconds * 1000
-        return respond(429,{error:'telegram_wait',retryAfter:error.seconds})
-      }
+      const wait = cooldown(error)
+      if (wait) return respond(429,wait)
       fail(502,'telegram_error')
     } finally {
       clearTimeout(timer)

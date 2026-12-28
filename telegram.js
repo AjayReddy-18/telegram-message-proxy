@@ -1,3 +1,4 @@
+const {createPager, navigation} = require('./pagination')
 const fs = require('node:fs')
 
 function clientFor(session) {
@@ -16,7 +17,7 @@ function clientFor(session) {
 }
 
 // Register before sending. A fast bot may answer before sendMessage resolves.
-function exchange(client, bot, filter, mode, message, signal) {
+function exchange(client, bot, filter, mode, message, signal, pager, page) {
   return new Promise((resolve, reject) => {
     let sent, done = false
     const early = []
@@ -24,8 +25,10 @@ function exchange(client, bot, filter, mode, message, signal) {
     const replies = new Map()
     let timer
     function flush() {
-      const messages = [...replies.values()]
-      finish(null, {response:messages[0], messages, messageCount:messages.length})
+      const events = [...replies.values()]
+      const messages = events.map(m => m.message)
+      const pagination = pager?.publish(events, sent.id)
+      finish(null, {response:messages[0], messages, messageCount:messages.length, pagination})
     }
     function finish(error, result) {
       if (done) return
@@ -47,18 +50,45 @@ function exchange(client, bot, filter, mode, message, signal) {
         if (early.length < 50) early.push(m)
         return
       }
+      if (page) {
+        // An edit keeps its ID. A replacement must be newer and show the requested page.
+        const nav = navigation(m)
+        if (m.id < page.id || nav?.current !== page.target || nav.total !== page.total) return
+        if (m.id !== page.id && m.replyTo?.replyToMsgId &&
+            ![page.id, sent.id].includes(m.replyTo.replyToMsgId)) return
+        // A replacement may follow a transient edit of the original message.
+        if (replies.size && !replies.has(m.id) && m.id === page.id) return
+        replies.clear()
+        replies.set(m.id, m)
+        clearTimeout(timer)
+        timer = setTimeout(flush, 250)
+        return
+      }
       if (m.id <= sent.id) return
       const reply = m.replyTo?.replyToMsgId
       if (reply && reply !== sent.id && !replies.has(reply)) return
       if (mode === 'direct' && !reply) return
       if (mode === 'direct' || mode === 'next') return finish(null, m.message)
       // A short quiet period lets the bot send multiple texts or edit a placeholder.
-      replies.set(m.id, m.message)
+      replies.set(m.id, m)
       clearTimeout(timer)
       timer = setTimeout(flush, 750)
     }
     for (const event of filters) client.addEventHandler(handle, event)
     signal.addEventListener('abort', abort, {once:true})
+    if (page) {
+      sent = {id:page.requestId}
+      // The edit can arrive before the callback acknowledgement.
+      Promise.resolve().then(() => {
+        const {Api} = require('telegram')
+        return client.invoke(new Api.messages.GetBotCallbackAnswer({
+          peer:bot, msgId:page.id, data:page.data
+        }))
+      }).catch(err => {
+        if (err.errorMessage !== 'BOT_RESPONSE_TIMEOUT') finish(err)
+      })
+      return
+    }
     Promise.resolve().then(() => client.sendMessage(bot, {
       message, parseMode: false, linkPreview: false
     })).then(result => {
@@ -82,10 +112,18 @@ async function connect() {
   if (!bot.bot) throw Error('Expected bot')
   const { EditedMessage } = require('telegram/events/EditedMessage')
   console.log('Telegram reply mode:', mode)
-  return (message, signal) => {
+  return createRelay(client,bot,mode,NewMessage,EditedMessage)
+}
+
+function createRelay(client,bot,mode,NewMessage,EditedMessage) {
+  const pager = createPager()
+  return (message, signal, cursor) => {
+    const page = cursor && pager.take(cursor)
+    if (cursor && !page) throw Error('invalid_cursor')
+    if (!cursor) pager.reset()
     const filters = [new NewMessage({incoming:true})]
     if (mode !== 'direct' && mode !== 'next') filters.push(new EditedMessage({incoming:true}))
-    return exchange(client, bot, filters, mode, message, signal)
+    return exchange(client, bot, filters, mode, message, signal, pager, page)
   }
 }
-module.exports = {clientFor, connect, exchange}
+module.exports = {clientFor, connect, exchange, createRelay}

@@ -54,4 +54,56 @@ By default the HTTP response is JSON. In raw mode, `response` holds the first te
 - All requests share Telegram conversation history and account privileges. Even direct replies can contain prior context. Use a stateless bot and enforce permitted commands in your calling backend before serving independent users. Let users know messages go to Telegram and the third party.
 - Invalid input returns 400, 413 or 415. Invalid bearer credentials return 401. One request at a time, up to 10 per minute globally. A 429 means busy or rate limited.
 - A Telegram error (502) or timeout (504) releases the request slot automatically. Telegram wait limits return 429 with retryAfter in seconds and expire automatically. Do not blindly resend, since a timed-out message may have arrived.
-- Tests use in-memory HTTP requests and simulated Telegram events. They require no account or dependencies.
+- Tests use in-memory HTTP requests and simulated Telegram events. They require installed dependencies but no account.
+
+## Telegram pagination
+
+In Telegram mode with REPLY_MODE=raw, POST /api/message with JSON
+`{"message":"Hello"}` automatically follows up to four Next arrows for five
+pages total. Set `pageLimit` to an integer from 1 to 5 to change the limit.
+Use `{"message":"Hello","pageLimit":1}` for manual navigation. Plain text
+defaults to one page and joins messages with newlines if a larger limit is set.
+
+For a recognized three-button pager such as ⬅️ | 1\2 | ➡️, a batch includes
+the original messages plus each additional page. The pages array excludes
+any introductory summary. The pagination object describes the last page
+retrieved. Single-page requests and unrecognized keyboards omit pages.
+
+```json
+{
+  "success": true,
+  "response": "Summary",
+  "messages": ["Summary", "First page", "Second page"],
+  "messageCount": 3,
+  "pages": [{"page":1,"text":"First page"},{"page":2,"text":"Second page"}],
+  "pagination": {
+    "page": 2, "totalPages": 2, "messageIndex": 2,
+    "previousCursor": "example-token", "nextCursor": null
+  }
+}
+```
+
+All steps share the 30-second request timeout. If a later step fails, JSON
+includes the pages retrieved so far and a pageError object. Check pageError
+even on HTTP 200. The plain text format omits errors for partial results.
+
+Pass the returned nextCursor or previousCursor as cursor. A null value
+means the direction is unavailable. Use the latest response for each step.
+
+```sh
+curl http://127.0.0.1:3000/api/page \
+  -H "Authorization: Bearer $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"cursor":"REPLACE_WITH_RETURNED_CURSOR"}'
+```
+
+Only the first recognized pager per reply is exposed. POST /api/page invokes
+one arrow callback per request. It waits for an edit or a replacement text
+with the expected page number and total (1/2, 1\2 or 1 of 2). Missing or
+changed counters, popups and file-only responses can time out (504).
+Standalone updates can still be misattributed. Use a dedicated chat with
+a trusted bot and a single caller. The bot controls what its arrows do.
+
+Cursors expire after five minutes, a new message, a navigation attempt
+with a valid cursor, or a restart. HTTP 410 means start a fresh request.
+Plain text omits metadata. Mock, direct and next modes do not issue cursors.
