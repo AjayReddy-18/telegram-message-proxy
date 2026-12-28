@@ -107,3 +107,14 @@ a trusted bot and a single caller. The bot controls what its arrows do.
 Cursors expire after five minutes, a new message, a navigation attempt
 with a valid cursor, or a restart. HTTP 410 means start a fresh request.
 Plain text omits metadata. Mock, direct and next modes do not issue cursors.
+
+## Optional Render keep-alive
+
+Set KEEP_ALIVE=true in the Render service environment to request the public
+/live endpoint every 10 minutes while the process is running. The timer is
+disabled by default and outside Render. It sends no credentials and never
+contacts Telegram. Each check times out after 15 seconds.
+
+Render can still restart or suspend the instance. A sleeping process cannot
+wake itself. A full month of uptime can consume 744 of the workspace's
+750 shared free instance hours. Check usage before enabling this option.

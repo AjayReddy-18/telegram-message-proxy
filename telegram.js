@@ -104,7 +104,7 @@ async function connect() {
   const mode = process.env.REPLY_MODE || 'raw'
   if (!/^[a-z][a-z0-9_]{3,31}$/i.test(name || '') || !['direct','next','raw'].includes(mode))
     throw Error('Invalid bot or reply mode')
-  const client = clientFor(fs.readFileSync('.session','utf8').trim())
+  const client = clientFor((process.env.TG_SESSION || fs.readFileSync('.session','utf8')).trim())
   const { NewMessage } = require('telegram/events')
   await client.connect()
   if (!await client.checkAuthorization()) throw Error('Login required')
