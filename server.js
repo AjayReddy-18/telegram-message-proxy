@@ -46,6 +46,7 @@ function createServer(send, key, timeout = 30000) {
     }
     const fail = (status,error) => respond(status,{error})
     const retryAfter = Math.ceil((retryAt - Date.now()) / 1000)
+    if (req.method === 'GET' && req.url === '/live') return respond(200,{status:'ok'})
     if (req.method === 'GET' && req.url === '/health')
       return retryAfter > 0 ? respond(503,{status:'cooldown',retryAfter})
         : respond(200,{status:busy ? 'busy' : 'ready'})
@@ -114,8 +115,9 @@ async function main() {
   const {MODE,API_KEY,PORT='3000'} = process.env
   if (!['mock','telegram'].includes(MODE)) throw Error()
   const send = MODE === 'mock' ? mockReply : await connect()
-  createServer(send,API_KEY).listen(Number(PORT),'127.0.0.1',() =>
-    console.log(MODE + ' message proxy on http://127.0.0.1:' + PORT))
+  const host = process.env.RENDER === 'true' ? '0.0.0.0' : '127.0.0.1'
+  createServer(send,API_KEY).listen(Number(PORT),host,() =>
+    console.log(MODE + ' message proxy listening on port ' + PORT))
 }
 if (require.main === module) main().catch(() => {
   console.error('Startup failed. Check .env, dependencies, session and bot access.')
